@@ -745,6 +745,42 @@ func TestXMLFormatIsWellFormed(t *testing.T) {
 	}
 }
 
+func TestXMLReportIncludesProbeFields(t *testing.T) {
+	length := int64(1234)
+	rt := int64(250)
+	res := result{
+		Host: "a.example.com", Live: true, ProbedURL: "https://a.example.com",
+		Length: &length, ResponseTimeMS: &rt, TLSMismatch: true,
+	}
+	var out bytes.Buffer
+	if err := writeResults(&out, []result{res}, config{format: formatXML}); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Results []struct {
+			ContentLength  *int64 `xml:"content_length"`
+			ResponseTimeMS *int64 `xml:"response_time_ms"`
+			TLSMismatch    bool   `xml:"tls_mismatch"`
+		} `xml:"result"`
+	}
+	if err := xml.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("output is not valid XML: %v\n%s", err, out.String())
+	}
+	if len(doc.Results) != 1 {
+		t.Fatalf("decoded %d results, want 1", len(doc.Results))
+	}
+	got := doc.Results[0]
+	if got.ContentLength == nil || *got.ContentLength != length {
+		t.Fatalf("content_length = %v, want %d", got.ContentLength, length)
+	}
+	if got.ResponseTimeMS == nil || *got.ResponseTimeMS != rt {
+		t.Fatalf("response_time_ms = %v, want %d", got.ResponseTimeMS, rt)
+	}
+	if !got.TLSMismatch {
+		t.Fatal("tls_mismatch was missing from the XML report")
+	}
+}
+
 func TestXMLEscapeDropsControlCharacters(t *testing.T) {
 	got := xmlEscape("a\x1bb<c")
 	if strings.ContainsAny(got, "\x1b") {
@@ -1704,6 +1740,22 @@ func TestCertMatchesHost(t *testing.T) {
 	}
 }
 
+func TestCertMatchesHostUsesSANsOverCommonName(t *testing.T) {
+	// A CN that matches while the SANs do not is a certificate browsers reject.
+	sanCert := &x509.Certificate{
+		Subject:  pkix.Name{CommonName: "api.example.com"},
+		DNSNames: []string{"other.example.com"},
+	}
+	if certMatchesHost(sanCert, "api.example.com") {
+		t.Fatal("CN matched although the SANs exist and do not cover the host")
+	}
+	// CN-only certificates are rejected by modern clients as well.
+	cnOnly := &x509.Certificate{Subject: pkix.Name{CommonName: "api.example.com"}}
+	if certMatchesHost(cnOnly, "api.example.com") {
+		t.Fatal("CN-only certificate was accepted; modern clients ignore the CN")
+	}
+}
+
 func TestParentDomain(t *testing.T) {
 	tests := map[string]string{
 		"a.example.com":         "example.com",
@@ -2442,6 +2494,81 @@ func TestParseFlagsJSONWinsOverJSONExtension(t *testing.T) {
 func TestParseFlagsRejectsListFlagAndPositionalTogether(t *testing.T) {
 	if _, err := parseFlags([]string{"-l", "a.txt", "b.txt"}); err == nil {
 		t.Fatal("expected an error when -l and a positional file are both given")
+	}
+}
+
+func TestParseFlagsRejectsRenderWithInput(t *testing.T) {
+	if _, err := parseFlags([]string{"-render", "live.jsonl", "-l", "subs.txt"}); err == nil {
+		t.Fatal("expected an error when -render is combined with -l")
+	}
+	if _, err := parseFlags([]string{"-render", "live.jsonl", "subs.txt"}); err == nil {
+		t.Fatal("expected an error when -render is combined with a positional file")
+	}
+}
+
+func TestApplyHeadersSetsHost(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://203.0.113.10/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyHeaders(req, http.Header{
+		"Host":    {"internal.example"},
+		"X-Recon": {"palm"},
+	})
+	if req.Host != "internal.example" {
+		t.Fatalf("req.Host = %q, want internal.example", req.Host)
+	}
+	if got := req.Header.Get("Host"); got != "" {
+		t.Fatalf("Host leaked into Header (%q); Go would ignore it there", got)
+	}
+	if got := req.Header.Get("X-Recon"); got != "palm" {
+		t.Fatalf("X-Recon = %q, want palm", got)
+	}
+}
+
+func TestReportsVersion(t *testing.T) {
+	tests := []struct {
+		output string
+		want   string
+		ok     bool
+	}{
+		{"palm 0.7.7\n", "0.7.7", true},
+		{"palm 0.7.7\r\n", "0.7.7", true},
+		{"palm 10.1.2\n", "0.1", false},
+		{"palm 0.7.70\n", "0.7.7", false},
+		{"", "0.7.7", false},
+	}
+	for _, tt := range tests {
+		if got := reportsVersion(tt.output, tt.want); got != tt.ok {
+			t.Errorf("reportsVersion(%q, %q) = %v, want %v", tt.output, tt.want, got, tt.ok)
+		}
+	}
+}
+
+func TestResolverDialHonorsTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	pool := newResolverPool([]string{ln.Addr().String()})
+	conn, err := pool.resolvers[0].Dial(context.Background(), "tcp", "")
+	if err != nil {
+		t.Fatalf("tcp dial through the pool failed: %v", err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*net.TCPConn); !ok {
+		t.Fatalf("dial returned %T, want *net.TCPConn", conn)
 	}
 }
 

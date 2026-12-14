@@ -32,7 +32,7 @@ import (
 	"time"
 )
 
-var version = "0.7.6"
+var version = "0.7.7"
 
 const modulePath = "github.com/kaaangumus/palm"
 const latestReleaseURL = "https://api.github.com/repos/kaaangumus/palm/releases/latest"
@@ -942,6 +942,11 @@ func parseFlags(args []string) (config, error) {
 		}
 		cfg.inputFile = fs.Arg(0)
 	}
+	// -render reads its own JSONL file; a scan input next to it would otherwise
+	// be ignored without a word.
+	if cfg.renderFile != "" && cfg.inputFile != "" {
+		return cfg, errors.New("-render cannot be combined with -l or a positional input file")
+	}
 
 	// A named -format always wins. Otherwise the output extension decides, so
 	// "-o report.html" produces HTML instead of a text file with an .html name.
@@ -1198,7 +1203,8 @@ func updatePalmTo(stdout, stderr io.Writer, latest releaseInfo) error {
 		if err := cmd.Run(); err != nil {
 			return err
 		}
-		fmt.Fprintln(stdout, "update complete")
+		fmt.Fprintln(stdout, "go install finished")
+		fmt.Fprintln(stdout, "note: go install writes to GOBIN (default ~/go/bin), which may not be the palm this shell runs; check `command -v palm`")
 		fmt.Fprintln(stdout, "restart your shell or run `hash -r` if your shell cached the old binary")
 		return nil
 	}
@@ -1298,11 +1304,15 @@ func selfUpdate(latest releaseInfo, stdout io.Writer) error {
 		return err
 	}
 
+	// The check must not fail open: a binary that cannot be executed here is
+	// exactly the case where installing it unverified is the least safe option.
 	wantVersion := strings.TrimPrefix(latest.TagName, "v")
-	if out, err := exec.Command(tmpPath, "-version").Output(); err == nil {
-		if !strings.Contains(string(out), wantVersion) {
-			return fmt.Errorf("downloaded binary reports %q, expected %s", strings.TrimSpace(string(out)), wantVersion)
-		}
+	out, err := exec.Command(tmpPath, "-version").Output()
+	if err != nil {
+		return fmt.Errorf("cannot verify the downloaded binary: %w", err)
+	}
+	if !reportsVersion(string(out), wantVersion) {
+		return fmt.Errorf("downloaded binary reports %q, expected %s", strings.TrimSpace(string(out)), wantVersion)
 	}
 
 	if err := replaceExecutable(tmpPath, exe); err != nil {
@@ -1310,6 +1320,17 @@ func selfUpdate(latest releaseInfo, stdout io.Writer) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// reportsVersion matches the exact "palm <version>" line. A substring test
+// would let a wrong binary pass when its version merely contains ours.
+func reportsVersion(output, want string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(line) == "palm "+want {
+			return true
+		}
+	}
+	return false
 }
 
 func checkWritable(dir string) error {
@@ -2235,8 +2256,11 @@ func newResolverPool(addrs []string) *resolverPool {
 		resolvers = append(resolvers, &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				// network is "udp" normally and "tcp" when a truncated answer
+				// forces the resolver to retry; honouring it keeps that retry
+				// working. address is ignored on purpose: -r pins the resolver.
 				dialer := &net.Dialer{}
-				return dialer.DialContext(ctx, "udp", addr)
+				return dialer.DialContext(ctx, network, addr)
 			},
 		})
 	}
@@ -2626,9 +2650,17 @@ func doRequest(ctx context.Context, target, method string, cfg config, client *h
 }
 
 // applyHeaders overwrites request headers from -H, replacing any default Go set
-// for the same name.
+// for the same name. Host is special: Go sends Request.Host and ignores a Host
+// entry in Header, so a virtual-host probe (-H "Host: internal.example") would
+// otherwise be dropped without a word.
 func applyHeaders(req *http.Request, headers http.Header) {
 	for name, values := range headers {
+		if strings.EqualFold(name, "Host") {
+			if len(values) > 0 {
+				req.Host = strings.TrimSpace(values[0])
+			}
+			continue
+		}
 		req.Header.Del(name)
 		for _, value := range values {
 			req.Header.Add(name, value)
@@ -2674,42 +2706,10 @@ func certMatchesHost(cert *x509.Certificate, host string) bool {
 	if host == "" {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		for _, certIP := range cert.IPAddresses {
-			if certIP.Equal(ip) {
-				return true
-			}
-		}
-		return false
-	}
-	if matchCertName(cert.Subject.CommonName, host) {
-		return true
-	}
-	for _, name := range cert.DNSNames {
-		if matchCertName(name, host) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchCertName(pattern, host string) bool {
-	pattern = strings.TrimSuffix(strings.ToLower(pattern), ".")
-	if pattern == "" {
-		return false
-	}
-	if pattern == host {
-		return true
-	}
-	if !strings.HasPrefix(pattern, "*.") {
-		return false
-	}
-	suffix := pattern[1:] // ".example.com"
-	if !strings.HasSuffix(host, suffix) {
-		return false
-	}
-	label := strings.TrimSuffix(host, suffix)
-	return label != "" && !strings.Contains(label, ".")
+	// VerifyHostname applies the same rules browsers use: subject alternative
+	// names only (a Common Name is ignored once SANs exist, and ignored entirely
+	// on modern clients), one-label wildcards, and IP addresses against IP SANs.
+	return cert.VerifyHostname(host) == nil
 }
 
 func sameHost(a, b string) bool {
@@ -3078,6 +3078,12 @@ func (e *xmlEmitter) Emit(w io.Writer, res result) error {
 	if res.StatusCode > 0 {
 		fmt.Fprintf(&b, "    <status_code>%d</status_code>\n", res.StatusCode)
 	}
+	if res.Length != nil {
+		fmt.Fprintf(&b, "    <content_length>%d</content_length>\n", *res.Length)
+	}
+	if res.ResponseTimeMS != nil {
+		fmt.Fprintf(&b, "    <response_time_ms>%d</response_time_ms>\n", *res.ResponseTimeMS)
+	}
 	write("title", res.Title)
 	write("server", res.Server)
 	write("waf", res.WAF)
@@ -3089,6 +3095,7 @@ func (e *xmlEmitter) Emit(w io.Writer, res result) error {
 	if res.TLSDaysLeft != nil {
 		fmt.Fprintf(&b, "    <tls_days_left>%d</tls_days_left>\n", *res.TLSDaysLeft)
 	}
+	fmt.Fprintf(&b, "    <tls_mismatch>%t</tls_mismatch>\n", res.TLSMismatch)
 	fmt.Fprintf(&b, "    <takeover>%t</takeover>\n", res.Takeover)
 	fmt.Fprintf(&b, "    <dangling>%t</dangling>\n", res.Dangling)
 	fmt.Fprintf(&b, "    <wildcard>%t</wildcard>\n", res.Wildcard)

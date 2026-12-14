@@ -276,6 +276,15 @@ Send custom methods or headers:
 palm subs.txt -method GET -H "User-Agent: palm-recon" -H "X-Recon: palm"
 ```
 
+`-H "Host: internal.example"` really changes the Host header, so a virtual host
+can be probed over a shared address:
+
+```bash
+echo shared.example.com | palm -mode http -H "Host: internal.example" -print host
+```
+
+(The probe still connects to the host you give it; TLS SNI stays that name.)
+
 Use your own DNS resolvers:
 
 ```bash

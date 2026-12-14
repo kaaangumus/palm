@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.7
+
+Fixes:
+
+- `-H "Host: ..."` now sets the request Host instead of a Header entry Go drops, so virtual-host probing works. The takeover body request benefits too.
+- `-update` fails closed when the downloaded binary cannot be executed for its version check; previously the check was skipped and the binary was installed anyway. The reported version must match the `palm <version>` line exactly, not as a substring.
+- Custom resolvers from `-r` honour the `network` argument of their dialer, so the TCP retry for a truncated DNS answer actually uses TCP.
+- `-tls` matches certificates the way browsers do: SANs only, with the Common Name ignored. A CN that disagrees with the SANs no longer hides `tls_mismatch`.
+- XML reports include `content_length`, `response_time_ms` and `tls_mismatch`, which were already present in JSON and text output.
+- `-render` combined with `-l` or a positional input file is rejected instead of silently ignoring the scan input.
+- The `go install` fallback message says where the binary was written and warns that it may not be the palm the shell runs.
+
 ## 0.7.6
 
 Fixes:
