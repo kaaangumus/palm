@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -602,6 +603,7 @@ func TestDisplayValueKinds(t *testing.T) {
 		{config{printKind: "auto", mode: "http"}, "https://api.example.com"},
 		{config{printKind: "host", mode: "http"}, "api.example.com"},
 		{config{printKind: "url", mode: "http"}, "https://api.example.com"},
+		{config{printKind: "url", noScheme: true, mode: "http"}, "api.example.com"},
 		{config{printKind: "auto", mode: "dns"}, "api.example.com"},
 		{config{noScheme: true, mode: "http"}, "api.example.com"},
 	}
@@ -1105,7 +1107,7 @@ func TestUsageUsesTurkishLocale(t *testing.T) {
 	t.Setenv("LANGUAGE", "")
 	t.Setenv("LANG", "")
 
-	got := usage()
+	got := usageLang("")
 	if !strings.Contains(got, "Kullanim:") {
 		t.Fatalf("usage() did not return Turkish help: %q", got)
 	}
@@ -1120,7 +1122,7 @@ func TestUsageDefaultsToEnglish(t *testing.T) {
 	t.Setenv("LANGUAGE", "")
 	t.Setenv("LANG", "en_US.UTF-8")
 
-	got := usage()
+	got := usageLang("")
 	if !strings.Contains(got, "Usage:") {
 		t.Fatalf("usage() did not return English help: %q", got)
 	}
@@ -1648,7 +1650,7 @@ func TestDetectTakeoverFlagsDanglingProvider(t *testing.T) {
 		return "gone.elasticbeanstalk.com.", nil
 	}
 
-	tr := detectTakeover(context.Background(), "old.example.com", time.Second, nil, http.DefaultClient, nil, false)
+	tr := detectTakeover(context.Background(), "old.example.com", config{timeout: time.Second}, nil, http.DefaultClient, false)
 	if !tr.Vulnerable || tr.Provider != "aws-elasticbeanstalk" {
 		t.Fatalf("got vulnerable=%v provider=%q, want aws-elasticbeanstalk", tr.Vulnerable, tr.Provider)
 	}
@@ -2403,5 +2405,184 @@ func TestIncludeDeadAddsDeadHostsToJSONL(t *testing.T) {
 	}
 	if !cfg.includeDead {
 		t.Fatal("-include-dead did not set includeDead")
+	}
+}
+
+// writeResults runs the emitter pipeline over an in-memory slice. It lives with
+// the tests so the scan path and the assertions share one emitter behaviour.
+func writeResults(w io.Writer, results []result, cfg config) error {
+	em := newEmitter(cfg)
+	if err := em.Begin(w); err != nil {
+		return err
+	}
+	for _, res := range results {
+		if err := em.Emit(w, res); err != nil {
+			return err
+		}
+	}
+	return em.End(w)
+}
+
+func TestParseFlagsJSONWinsOverJSONExtension(t *testing.T) {
+	// -json asks for JSON lines; a .json output name must not turn it into a
+	// single array and fail the run.
+	cfg, err := parseFlags([]string{"-json", "-o", "live.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.format != formatJSONL {
+		t.Fatalf("format = %q, want jsonl when -json is explicit", cfg.format)
+	}
+
+	if _, err := parseFlags([]string{"-json", "-o", "live.xml"}); err == nil {
+		t.Fatal("-json with a .xml output should still fail")
+	}
+}
+
+func TestParseFlagsRejectsListFlagAndPositionalTogether(t *testing.T) {
+	if _, err := parseFlags([]string{"-l", "a.txt", "b.txt"}); err == nil {
+		t.Fatal("expected an error when -l and a positional file are both given")
+	}
+}
+
+func TestResolverPoolLookupDoesNotReorderCachedSlice(t *testing.T) {
+	pool := newResolverPool(nil)
+	pool.store("sort.example", []string{"10.0.0.2", "10.0.0.1"})
+
+	ips, err := lookupHostWithCtx(context.Background(), "sort.example", pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sort.StringsAreSorted(ips) {
+		t.Fatalf("lookup result = %v, want sorted", ips)
+	}
+	cached, ok := pool.cached("sort.example")
+	if !ok {
+		t.Fatal("cache entry disappeared")
+	}
+	if cached[0] != "10.0.0.2" {
+		t.Fatalf("cache was reordered in place: %v", cached)
+	}
+}
+
+func TestResultWriterCreatesParentDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "reports", "out.txt")
+	rw, err := openResultWriter(path, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rw.Abort()
+	if _, err := rw.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "ok" {
+		t.Fatalf("output = %q, %v", data, err)
+	}
+}
+
+func TestPublishedChecksumFailsWithoutChecksums(t *testing.T) {
+	_, err := publishedChecksum(releaseInfo{
+		TagName: "v0.0.0",
+		Assets:  []releaseAsset{{Name: "palm_linux_amd64"}},
+	}, "palm_linux_amd64")
+	if err == nil {
+		t.Fatal("expected an error when the release has no checksums.txt")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestDoRequestTitleStopsReadingEarly(t *testing.T) {
+	const filler = 1 << 20
+	page := "<html><head><title>Hello Palm</title></head><body>" +
+		strings.Repeat("x", filler) + "</body></html>"
+	cr := &countingReader{r: strings.NewReader(page)}
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(cr),
+			Request:    req,
+		}, nil
+	})}
+
+	probe, err := doRequest(context.Background(), "https://example.test", http.MethodGet, config{title: true}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe.Title != "Hello Palm" {
+		t.Fatalf("title = %q, want %q", probe.Title, "Hello Palm")
+	}
+	if cr.n >= filler/2 {
+		t.Fatalf("read %d bytes; -title alone should stop at </title>", cr.n)
+	}
+}
+
+func TestFetchTakeoverBodySendsHeaders(t *testing.T) {
+	var got string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Recon")
+		_, _ = w.Write([]byte("provider page"))
+	}))
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	body := fetchTakeoverBody(context.Background(), host, server.Client(), config{
+		headers: http.Header{"X-Recon": []string{"palm"}},
+	})
+	if body != "provider page" {
+		t.Fatalf("body = %q, want the server page", body)
+	}
+	if got != "palm" {
+		t.Fatalf("X-Recon header = %q, want palm", got)
+	}
+}
+
+func TestXMLReportPropagatesWriteError(t *testing.T) {
+	em := &xmlEmitter{cfg: config{format: formatXML}}
+	if err := em.Emit(failingWriter{}, result{Host: "a.example.com"}); err == nil {
+		t.Fatal("xml emitter returned nil for a failing writer")
+	}
+}
+
+func TestRunInterruptedCommitsPartialOutput(t *testing.T) {
+	old := notifyContext
+	t.Cleanup(func() { notifyContext = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	notifyContext = func(context.Context, ...os.Signal) (context.Context, context.CancelFunc) {
+		return ctx, func() {}
+	}
+
+	dir := t.TempDir()
+	hosts := filepath.Join(dir, "hosts.txt")
+	if err := os.WriteFile(hosts, []byte("dead.example.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out.txt")
+
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"-l", hosts, "-mode", "dns", "-o", out}, strings.NewReader(""), &stdout, &stderr)
+	if !errors.Is(err, errInterrupted) {
+		t.Fatalf("run error = %v, want errInterrupted", err)
+	}
+	if _, statErr := os.Stat(out); statErr != nil {
+		t.Fatalf("partial output was not committed: %v", statErr)
 	}
 }

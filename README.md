@@ -54,7 +54,7 @@ Use it when you want to quickly answer:
 
 `palm` is not an `httpx` clone or a full web fingerprinting engine.
 
-It intentionally does not try to be a screenshot tool, technology detector, WAF/CDN analyzer, favicon hasher, TLS deep inspector, path brute forcer, or headless browser. Those jobs belong to specialized tools. `palm` stays small so the bug bounty workflow stays fast.
+It intentionally does not try to be a screenshot tool, technology detector, full WAF/CDN classifier, favicon hasher, deep TLS inspector, path brute forcer, or headless browser. The `-waf` and `-tls` flags are lightweight hints taken from the probe palm already makes; exhaustive fingerprinting and certificate analysis belong to specialized tools. `palm` stays small so the bug bounty workflow stays fast.
 
 ## Install
 
@@ -364,6 +364,9 @@ palm subs.txt -o data.json          # JSON array
 palm subs.txt -o report.html -format text   # explicit -format still wins
 ```
 
+`-json` always means JSON lines and wins over a `.json` output name, so
+`-json -o live.json` still writes JSONL; use `-format json` for a single array.
+
 Convert a saved scan without scanning again:
 
 ```bash
@@ -411,7 +414,7 @@ palm subs.txt -q -no-scheme        # api.example.com
 palm subs.txt -status -no-scheme   # api.example.com [200 | ip=...]
 ```
 
-`-no-scheme` affects text output only; JSON keeps full URLs so parsers still see the scheme.
+`-no-scheme` affects text output only; JSON keeps full URLs so parsers still see the scheme. It also applies with `-print url`, which keeps the path (`api.example.com/login`) but drops the scheme.
 
 The default still sorts by host name. `-no-sort` writes each result the moment it finishes, so a long scan starts printing immediately and memory stays flat. Filters, `-q`, `-json`, and the atomic output file behave the same either way.
 
@@ -450,7 +453,7 @@ Each host is probed once, and a working HTTPS host costs exactly one request:
 - DNS is resolved once per host. The address found in the DNS phase is reused by the HTTP dial, so a scan does not ask twice and both phases cannot disagree.
 - HTTP/2 stays enabled even though certificate verification is skipped, so h2 sites only need one connection.
 - A failed `HEAD` (a server that hangs up or resets) is retried once with `GET`, which recovers sites that reject HEAD.
-- `-title` stops reading as soon as `</title>` is seen instead of downloading the whole capped body.
+- `-title` stops reading as soon as `</title>` is seen instead of downloading the whole capped body, unless `-waf` also needs the body.
 
 On a 240-host list, palm finishes in about 5.4 s where `httpx` needs 13.5 s, at roughly 25 MB resident. The run is network-bound: CPU stays under 8%, so the remaining time is spent waiting on hosts that never answer, and that is what `-timeout` controls.
 

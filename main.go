@@ -32,7 +32,7 @@ import (
 	"time"
 )
 
-var version = "0.7.5"
+var version = "0.7.6"
 
 const modulePath = "github.com/kaaangumus/palm"
 const latestReleaseURL = "https://api.github.com/repos/kaaangumus/palm/releases/latest"
@@ -598,6 +598,9 @@ func detectWAF(header http.Header, cookies []*http.Cookie, body []byte) string {
 var (
 	errInterrupted = errors.New("interrupted")
 	lookPath       = exec.LookPath
+	// notifyContext is a variable so tests can drive the interrupt path without
+	// sending a real signal.
+	notifyContext = signal.NotifyContext
 )
 
 func main() {
@@ -648,7 +651,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return nil
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := notifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
 	target := stdout
@@ -930,17 +933,22 @@ func parseFlags(args []string) (config, error) {
 		os.Exit(0)
 	}
 	cfg.renderFile = strings.TrimSpace(*render)
-	if cfg.inputFile == "" && fs.NArg() > 0 {
-		cfg.inputFile = fs.Arg(0)
-	}
 	if fs.NArg() > 1 {
 		return cfg, errors.New("only one input file can be provided")
+	}
+	if fs.NArg() == 1 {
+		if cfg.inputFile != "" {
+			return cfg, errors.New("input file given both with -l and as a positional argument")
+		}
+		cfg.inputFile = fs.Arg(0)
 	}
 
 	// A named -format always wins. Otherwise the output extension decides, so
 	// "-o report.html" produces HTML instead of a text file with an .html name.
+	// -json is an explicit request for JSON lines, so a .json extension must not
+	// turn it into a single array and fail the run.
 	if !formatExplicit && cfg.outputFile != "" {
-		if inferred := formatFromExtension(cfg.outputFile); inferred != "" {
+		if inferred := formatFromExtension(cfg.outputFile); inferred != "" && !(cfg.jsonOut && inferred == formatJSON) {
 			cfg.format = inferred
 		}
 	}
@@ -1271,16 +1279,20 @@ func selfUpdate(latest releaseInfo, stdout io.Writer) error {
 		return err
 	}
 
-	if expected, err := publishedChecksum(latest, assetName); err == nil && expected != "" {
-		sum, err := fileSHA256(tmpPath)
-		if err != nil {
-			return err
-		}
-		if !strings.EqualFold(sum, expected) {
-			return fmt.Errorf("checksum mismatch for %s", assetName)
-		}
-		fmt.Fprintln(stdout, "checksum verified")
+	// Every release publishes checksums.txt; a missing or unreadable one must
+	// stop the update rather than install an unverified binary.
+	expected, err := publishedChecksum(latest, assetName)
+	if err != nil {
+		return fmt.Errorf("cannot verify the download: %w", err)
 	}
+	sum, err := fileSHA256(tmpPath)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(sum, expected) {
+		return fmt.Errorf("checksum mismatch for %s", assetName)
+	}
+	fmt.Fprintln(stdout, "checksum verified")
 
 	if err := os.Chmod(tmpPath, 0o755); err != nil && runtime.GOOS != "windows" {
 		return err
@@ -1330,11 +1342,12 @@ func downloadTo(dst *os.File, url string) error {
 }
 
 // publishedChecksum returns the sha256 for an asset from checksums.txt, which
-// the release workflow publishes next to the binaries.
+// the release workflow publishes next to the binaries. A release without that
+// file, or without an entry for the asset, is an error: the caller fails closed.
 func publishedChecksum(latest releaseInfo, assetName string) (string, error) {
 	checksums, ok := findAsset(latest.Assets, "checksums.txt")
 	if !ok {
-		return "", nil
+		return "", fmt.Errorf("release %s has no checksums.txt", latest.TagName)
 	}
 	client := &http.Client{Timeout: time.Minute}
 	req, err := http.NewRequest(http.MethodGet, checksums.URL, nil)
@@ -1354,7 +1367,11 @@ func publishedChecksum(latest releaseInfo, assetName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return parseChecksums(string(data), assetName), nil
+	sum := parseChecksums(string(data), assetName)
+	if sum == "" {
+		return "", fmt.Errorf("checksums.txt has no entry for %s", assetName)
+	}
+	return sum, nil
 }
 
 // parseChecksums reads "hash  filename" lines, the format of sha256sum output.
@@ -1407,10 +1424,6 @@ func usageError(lang string) error {
 	return errors.New(strings.TrimSpace(usageLang(lang)))
 }
 
-func usage() string {
-	return usageLang("")
-}
-
 // usageLang picks the help language: "en" and "tr" force one, anything else
 // (including "") follows the locale.
 func usageLang(lang string) string {
@@ -1432,7 +1445,7 @@ func enUsage() string {
 Usage:
   subfinder -d example.com -silent | palm
   palm subs.txt
-  dnsx -l subs.txt -silent | palm -mode http -status
+  palm subs.txt -mode dns -status -o resolved.txt
   palm subs.txt -mc 200,301,302 -title -server
   palm -l subs.txt -mode both -json -o live.jsonl
 
@@ -1487,7 +1500,7 @@ func trUsageFresh() string {
 Kullanim:
   subfinder -d example.com -silent | palm
   palm subs.txt
-  dnsx -l subs.txt -silent | palm -mode http -status
+  palm subs.txt -mode dns -status -o resolved.txt
   palm subs.txt -mc 200,301,302 -title -server
   palm subs.txt -rt -location -follow-redirects=false
   palm -l subs.txt -mode both -json -o live.jsonl
@@ -1545,10 +1558,6 @@ func isTurkishLocale() bool {
 		}
 	}
 	return false
-}
-
-func localizedToolsUsage() string {
-	return localizedToolsUsageLang("")
 }
 
 func localizedToolsUsageLang(lang string) string {
@@ -1728,7 +1737,11 @@ func openResultWriter(path string, stdout io.Writer) (*resultWriter, error) {
 	if path == "" {
 		return &resultWriter{w: stdout}, nil
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".palm-*.tmp")
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(dir, ".palm-*.tmp")
 	if err != nil {
 		return nil, err
 	}
@@ -2001,7 +2014,7 @@ func checkHost(ctx context.Context, host string, cfg config, client *http.Client
 		// Fetch the page only when the HTTP phase actually succeeded; otherwise
 		// it just repeats the same timeout. The CNAME/dangling check still runs.
 		fetchBody := res.Live
-		tr := detectTakeover(ctx, host, cfg.timeout, resolvers, client, cfg.limiter, fetchBody)
+		tr := detectTakeover(ctx, host, cfg, resolvers, client, fetchBody)
 		res.CNAME = tr.CNAME
 		res.Takeover = tr.Vulnerable
 		res.Provider = tr.Provider
@@ -2025,14 +2038,17 @@ func lookupHostWithCtx(ctx context.Context, host string, resolvers *resolverPool
 	if err != nil {
 		return nil, err
 	}
+	// lookupHost may return the pool's cached slice; sort a copy so a concurrent
+	// dial reading the same entry never sees the cache reorder under it.
+	ips = append([]string(nil), ips...)
 	sort.Strings(ips)
 	return ips, nil
 }
 
 // detectTakeover resolves the CNAME chain, checks whether its target still
 // exists, and compares the served page against the provider fingerprints.
-func detectTakeover(ctx context.Context, host string, timeout time.Duration, resolvers *resolverPool, client *http.Client, limiter *rateLimiter, fetchBody bool) takeoverResult {
-	takeoverCtx, cancel := context.WithTimeout(ctx, timeout)
+func detectTakeover(ctx context.Context, host string, cfg config, resolvers *resolverPool, client *http.Client, fetchBody bool) takeoverResult {
+	takeoverCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
 
 	cname, err := lookupCNAME(takeoverCtx, host, resolvers)
@@ -2041,7 +2057,7 @@ func detectTakeover(ctx context.Context, host string, timeout time.Duration, res
 	}
 
 	out := takeoverResult{CNAME: cname, Dangling: cnameTargetMissing(takeoverCtx, host, cname, resolvers)}
-	return evaluateTakeover(takeoverCtx, host, out, client, limiter, fetchBody)
+	return evaluateTakeover(takeoverCtx, host, cfg, out, client, fetchBody)
 }
 
 // lookupHostForTakeover is a variable so the dangling-CNAME path can be tested
@@ -2072,12 +2088,12 @@ func isNXDomain(err error) bool {
 
 // evaluateTakeover keeps the resolved CNAME even when nothing matches, so
 // `-takeover -json` still shows the chain for manual review.
-func evaluateTakeover(ctx context.Context, host string, tr takeoverResult, client *http.Client, limiter *rateLimiter, fetchBody bool) takeoverResult {
+func evaluateTakeover(ctx context.Context, host string, cfg config, tr takeoverResult, client *http.Client, fetchBody bool) takeoverResult {
 	fingerprint, cnameMatched := matchTakeoverCNAME(tr.CNAME)
 	if !fetchBody || !needsBodyCheck(fingerprint, cnameMatched) {
 		return decideTakeover(tr, cnameMatched, "")
 	}
-	body := fetchTakeoverBody(ctx, host, client, limiter)
+	body := fetchTakeoverBody(ctx, host, client, cfg)
 	return decideTakeover(tr, cnameMatched, body)
 }
 
@@ -2170,9 +2186,9 @@ func cnameMatchesPattern(cname, pattern string) bool {
 	return false
 }
 
-func fetchTakeoverBody(ctx context.Context, host string, client *http.Client, limiter *rateLimiter) string {
+func fetchTakeoverBody(ctx context.Context, host string, client *http.Client, cfg config) string {
 	for _, scheme := range []string{"https", "http"} {
-		if err := limiter.Wait(ctx); err != nil {
+		if err := cfg.limiter.Wait(ctx); err != nil {
 			return ""
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+host, nil)
@@ -2180,6 +2196,7 @@ func fetchTakeoverBody(ctx context.Context, host string, client *http.Client, li
 			continue
 		}
 		req.Header.Set("User-Agent", "palm/"+version)
+		applyHeaders(req, cfg.headers)
 		resp, err := client.Do(req)
 		if err != nil {
 			continue
@@ -2319,6 +2336,8 @@ func (p *resolverPool) lookupHost(ctx context.Context, host string) ([]string, e
 	return ips, nil
 }
 
+// cached returns the pool's slice for host. Callers must not modify it: it is
+// shared with any concurrent dial for the same name.
 func (p *resolverPool) cached(host string) ([]string, bool) {
 	p.cacheMu.RLock()
 	defer p.cacheMu.RUnlock()
@@ -2540,12 +2559,7 @@ func doRequest(ctx context.Context, target, method string, cfg config, client *h
 		return httpProbe{}, err
 	}
 	req.Header.Set("User-Agent", "palm/"+version)
-	for name, values := range cfg.headers {
-		req.Header.Del(name)
-		for _, value := range values {
-			req.Header.Add(name, value)
-		}
-	}
+	applyHeaders(req, cfg.headers)
 	start := time.Now()
 	resp, err := client.Do(req)
 	elapsed := time.Since(start)
@@ -2577,27 +2591,49 @@ func doRequest(ctx context.Context, target, method string, cfg config, client *h
 		applyTLSSummary(&probe, resp.TLS, target)
 	}
 
-	// The title scan and the WAF check both want the body, so read at most once
-	// and reuse it. A HEAD response has no body to inspect.
+	// The title scan and the WAF check both want the body. When -waf is on the
+	// whole capped body is needed anyway, so read it once and reuse it. With
+	// -title alone, stream until </title> instead of downloading pages that put
+	// the title at the top. A HEAD response has no body to inspect.
 	needBody := method != http.MethodHead && (cfg.title || cfg.waf)
 	var body []byte
+	var streamedTitle string
 	if needBody {
-		body, _ = io.ReadAll(io.LimitReader(resp.Body, titleReadLimit))
+		if cfg.waf {
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, titleReadLimit))
+		} else {
+			streamedTitle = readTitle(io.LimitReader(resp.Body, titleReadLimit))
+		}
 	}
 
 	if cfg.waf {
 		probe.WAF = detectWAF(resp.Header, resp.Cookies(), body)
 	}
-	if cfg.title && body != nil {
+	if cfg.title && needBody {
 		// With redirects followed, the body belongs to the final URL. Only
 		// attribute a title when the page is still served by the probed host,
 		// otherwise a login page from another host would look like the
 		// subdomain's own title.
 		if sameHost(probe.URL, probe.FinalURL) {
-			probe.Title = titleFromBufferString(body)
+			if cfg.waf {
+				probe.Title = titleFromBufferString(body)
+			} else {
+				probe.Title = streamedTitle
+			}
 		}
 	}
 	return probe, nil
+}
+
+// applyHeaders overwrites request headers from -H, replacing any default Go set
+// for the same name.
+func applyHeaders(req *http.Request, headers http.Header) {
+	for name, values := range headers {
+		req.Header.Del(name)
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
 }
 
 // applyTLSSummary records the leaf certificate of the probed URL. Validation is
@@ -2861,19 +2897,6 @@ func shortErr(err error) string {
 	return msg
 }
 
-func writeResults(w io.Writer, results []result, cfg config) error {
-	em := newEmitter(cfg)
-	if err := em.Begin(w); err != nil {
-		return err
-	}
-	for _, res := range results {
-		if err := em.Emit(w, res); err != nil {
-			return err
-		}
-	}
-	return em.End(w)
-}
-
 // emitter writes a result stream in one of the -format shapes. Begin/End carry
 // the envelope (array brackets, XML declaration, HTML table), which lets the
 // streaming (-no-sort) path write results as they arrive.
@@ -2973,6 +2996,9 @@ func displayValue(res result, cfg config) string {
 	case "host":
 		return res.Host
 	case "url":
+		if cfg.noScheme {
+			return stripScheme(resultURL(res))
+		}
 		return resultURL(res)
 	}
 	value := resultURL(res)
@@ -3030,26 +3056,27 @@ func (e *xmlEmitter) Emit(w io.Writer, res result) error {
 	if !shouldEmit(res, e.cfg) {
 		return nil
 	}
+	// Build the element in memory so a write error surfaces once, from the final
+	// Write, instead of being ignored by each Fprintf.
+	var b bytes.Buffer
+	b.WriteString("  <result>\n")
 	write := func(tag, value string) {
 		if value == "" {
 			return
 		}
-		fmt.Fprintf(w, "    <%s>%s</%s>\n", tag, xmlEscape(value), tag)
+		fmt.Fprintf(&b, "    <%s>%s</%s>\n", tag, xmlEscape(value), tag)
 	}
 
-	if _, err := io.WriteString(w, "  <result>\n"); err != nil {
-		return err
-	}
 	write("host", res.Host)
-	fmt.Fprintf(w, "    <live>%t</live>\n", res.Live)
-	fmt.Fprintf(w, "    <dns>%t</dns>\n", res.DNS)
+	fmt.Fprintf(&b, "    <live>%t</live>\n", res.Live)
+	fmt.Fprintf(&b, "    <dns>%t</dns>\n", res.DNS)
 	for _, ip := range res.IPs {
 		write("ip", ip)
 	}
 	write("url", res.URL)
 	write("probed_url", res.ProbedURL)
 	if res.StatusCode > 0 {
-		fmt.Fprintf(w, "    <status_code>%d</status_code>\n", res.StatusCode)
+		fmt.Fprintf(&b, "    <status_code>%d</status_code>\n", res.StatusCode)
 	}
 	write("title", res.Title)
 	write("server", res.Server)
@@ -3060,13 +3087,14 @@ func (e *xmlEmitter) Emit(w io.Writer, res result) error {
 	write("tls_issuer", res.TLSIssuer)
 	write("tls_expires", res.TLSExpires)
 	if res.TLSDaysLeft != nil {
-		fmt.Fprintf(w, "    <tls_days_left>%d</tls_days_left>\n", *res.TLSDaysLeft)
+		fmt.Fprintf(&b, "    <tls_days_left>%d</tls_days_left>\n", *res.TLSDaysLeft)
 	}
-	fmt.Fprintf(w, "    <takeover>%t</takeover>\n", res.Takeover)
-	fmt.Fprintf(w, "    <dangling>%t</dangling>\n", res.Dangling)
-	fmt.Fprintf(w, "    <wildcard>%t</wildcard>\n", res.Wildcard)
+	fmt.Fprintf(&b, "    <takeover>%t</takeover>\n", res.Takeover)
+	fmt.Fprintf(&b, "    <dangling>%t</dangling>\n", res.Dangling)
+	fmt.Fprintf(&b, "    <wildcard>%t</wildcard>\n", res.Wildcard)
 	write("error", res.Error)
-	_, err := io.WriteString(w, "  </result>\n")
+	b.WriteString("  </result>\n")
+	_, err := w.Write(b.Bytes())
 	return err
 }
 

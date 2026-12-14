@@ -1,15 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.7.6
 
 Fixes:
 
-- `-render` now runs before the stdin/terminal check, so it works from an interactive shell and with `</dev/null`. `stdinIsTerminal` uses the platform `isTerminal` probe; `/dev/null` and `NUL` are character devices but not terminals.
-- `-render` treats a closed pipe as a normal early exit.
-- `-fw` is applied to JSON and XML reports too, not only text, JSONL and HTML.
-- `-waf` uses GET when the body is needed, so body-based WAF signatures work without `-title`.
-- `-takeover` keeps checking the CNAME chain when DNS resolution fails, so dangling CNAMEs on non-resolving hosts can be reported.
-- Added `-include-dead`: JSONL output keeps non-live hosts too, so dangling CNAME records survive a line-oriented pipeline.
+- `-title` reads only until `</title>` again when `-waf` is not also inspecting the body, so a page with a large body is no longer downloaded up to the 256 KB cap.
+- `-json` with a `.json` output file no longer fails: the explicit flag wins and the file is JSONL. Use `-format json` for a single array.
+- The DNS cache hands out a copy before sorting, so one host's sorted address list can never be reordered under a concurrent dial.
+- `-takeover`'s body request now sends the `-H` headers, matching the main probe.
+- `-update` fails closed when `checksums.txt` is missing or has no entry for the asset, instead of installing an unverified binary.
+- `-o` creates missing parent directories, like `-save-dir` already did.
+- `-no-scheme` now also applies with `-print url`.
+- `-l` together with a positional input file is rejected instead of silently ignoring the positional.
+- The XML emitter propagates write errors instead of swallowing them.
+- Help examples no longer pipe `dnsx`; `palm -mode dns` is shown instead.
+
+Docs:
+
+- README "What palm is not" no longer lists WAF and TLS inspection as out of scope; the lightweight `-waf`/`-tls` hints are called out instead.
+- The fixes that shipped in 0.7.5 were moved from "Unreleased" into the 0.7.5 section.
 
 ## 0.7.5
 
@@ -20,6 +29,12 @@ Fixes:
 - `dnsx` is no longer listed as a required step: `palm -mode dns` resolves hosts,
   so dnsx is optional.
 - README intro and "Works Great With" trimmed to the same set.
+- `-render` now runs before the stdin/terminal check, so it works from an interactive shell and with `</dev/null`. `stdinIsTerminal` uses the platform `isTerminal` probe; `/dev/null` and `NUL` are character devices but not terminals.
+- `-render` treats a closed pipe as a normal early exit.
+- `-fw` is applied to JSON and XML reports too, not only text, JSONL and HTML.
+- `-waf` uses GET when the body is needed, so body-based WAF signatures work without `-title`.
+- `-takeover` keeps checking the CNAME chain when DNS resolution fails, so dangling CNAMEs on non-resolving hosts can be reported.
+- Added `-include-dead`: JSONL output keeps non-live hosts too, so dangling CNAME records survive a line-oriented pipeline.
 
 ## 0.7.4
 
